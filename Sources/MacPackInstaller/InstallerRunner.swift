@@ -29,13 +29,15 @@ enum InstallerRunner {
         }
 
         let installerArguments = ["-verboseR", "-pkg", validatedPath, "-target", "/"]
+        let logOffset = InstallLogReader.currentSize()
         let result = invoke(
             executablePath: "/usr/sbin/installer",
             arguments: installerArguments,
             progress: progress
         )
-        guard result.exitCode != 0, shouldRetryWithRosetta(result) else {
-            return result
+        guard result.exitCode != 0 else { return result }
+        guard shouldRetryWithRosetta(result) else {
+            return diagnosed(result, logOffset: logOffset)
         }
 
         // Old Packages.app distributions gate on an Intel-only CPU check that
@@ -47,7 +49,30 @@ enum InstallerRunner {
             arguments: ["-x86_64", "/usr/sbin/installer"] + installerArguments,
             progress: progress
         )
-        return retried.exitCode == 0 ? retried : result
+        return retried.exitCode == 0 ? retried : diagnosed(result, logOffset: logOffset)
+    }
+
+    /// Replaces Installer's generic "Contact the software manufacturer"
+    /// line with the reason the package's own script printed, when it left one.
+    private static func diagnosed(
+        _ result: InstallerRunResult,
+        logOffset: UInt64
+    ) -> InstallerRunResult {
+        // syslogd appends to install.log asynchronously; give the failure
+        // record a moment to land before reading it.
+        var excerpt = ""
+        for attempt in 0..<4 {
+            if attempt > 0 { usleep(400_000) }
+            excerpt = InstallLogReader.read(from: logOffset)
+            if excerpt.contains("Install Failed:") || excerpt.contains("didFailWithError:") {
+                break
+            }
+        }
+        let summary = InstallFailureDiagnosis.summary(
+            installerSummary: result.summary,
+            installLog: excerpt
+        )
+        return InstallerRunResult(exitCode: result.exitCode, summary: summary)
     }
 
     private static func invoke(
@@ -150,6 +175,33 @@ enum InstallerRunner {
 
         if let event = InstallerOutputParser.event(from: clean) {
             progress(event)
+        }
+    }
+}
+
+enum InstallLogReader {
+    private static let path = "/var/log/install.log"
+    private static let maximumBytes: UInt64 = 4 * 1_024 * 1_024
+
+    static func currentSize() -> UInt64 {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+        return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+    }
+
+    /// Reads what was appended since `offset`, or the tail if the log was
+    /// rotated meanwhile.
+    static func read(from offset: UInt64) -> String {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return "" }
+        defer { try? handle.close() }
+        guard let end = try? handle.seekToEnd() else { return "" }
+        var start = offset <= end ? offset : 0
+        if end - start > maximumBytes { start = end - maximumBytes }
+        do {
+            try handle.seek(toOffset: start)
+            let data = try handle.readToEnd() ?? Data()
+            return String(decoding: data, as: UTF8.self)
+        } catch {
+            return ""
         }
     }
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 
 import importlib
+import io
 import os
 from pathlib import Path
 import plistlib
@@ -197,6 +198,46 @@ class VSTHookTests(unittest.TestCase):
         compatibility_tree.cleanup.assert_called_once()
         self.assertIs(cleaner.ableton_diagnostics, diagnostics)
         self.assertIs(cleaner.find_vst3_shadowed_by_au, matches)
+
+    def test_unreadable_live_database_skips_m4l_cleanup(self):
+        failing = Mock(side_effect=sqlite3.OperationalError("unable to open database file"))
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(macpack_hook._m4l_matches_or_skip(failing), (None, []))
+        self.assertIn("skipped Max for Live preset cleanup", output.getvalue())
+
+    def test_crashing_stage_does_not_skip_later_stages(self):
+        cleaner = SimpleNamespace(
+            ableton_diagnostics=Mock(),
+            find_vst3_shadowed_by_au=Mock(),
+            subprocess=SimpleNamespace(run=macpack_hook._ORIGINAL_SUBPROCESS_RUN),
+            main=Mock(side_effect=PermissionError("Operation not permitted")),
+            list_recent_plugins=Mock(),
+            configure_crash_reporter=Mock(),
+        )
+        compatibility_tree = Mock()
+        with (
+            patch.object(macpack_hook.os, "geteuid", return_value=0),
+            patch.dict(os.environ, {
+                "MACPACK_CLEANED_PLUGIN_PATH": "/test/recovery",
+                "MACPACK_LOGIN_USER": "test-user",
+                "MACPACK_PACKAGE_PATH": "/test/Example.pkg",
+            }),
+            patch.object(macpack_hook, "_load_canonical_cleaner", return_value=(cleaner, compatibility_tree)),
+            patch.object(macpack_hook, "_package_plugin_pair_stems", return_value={"x"}),
+            patch.object(macpack_hook, "_move_fresh_vst3_pairs") as fresh_cleanup,
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            self.assertEqual(macpack_hook.main(), 1)
+
+        fresh_cleanup.assert_called_once_with(cleaner, {"x"})
+        cleaner.list_recent_plugins.assert_called_once()
+        cleaner.configure_crash_reporter.assert_called_once_with(enable=False)
+        compatibility_tree.cleanup.assert_called_once()
+        self.assertIn(
+            "MacPack hook stage failed: duplicate cleanup (PermissionError: Operation not permitted)",
+            output.getvalue(),
+        )
+        self.assertIn("Traceback", output.getvalue())
 
     def test_readable_ableton_database_keeps_canonical_matches(self):
         with tempfile.TemporaryDirectory() as temporary:

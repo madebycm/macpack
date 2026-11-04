@@ -125,6 +125,8 @@ struct HUDView: View {
             Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
         case .waiting:
             Image(systemName: "pause.circle.fill").foregroundStyle(.orange)
+        case .blocked:
+            Image(systemName: "hourglass.circle.fill").foregroundStyle(.orange)
         case .staging, .installing, .postProcessing:
             ProgressView()
                 .controlSize(.mini)

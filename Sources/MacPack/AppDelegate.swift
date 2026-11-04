@@ -24,6 +24,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onStagingHandBack = { [weak self] url in
             self?.handBackToInstaller(url)
         }
+        model.onManualInstall = { [weak self] url in
+            self?.handBackToInstaller(url)
+        }
 
         let arguments = ProcessInfo.processInfo.arguments
         model.start(firstRun: arguments.contains("--first-run"))

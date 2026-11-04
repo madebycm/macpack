@@ -89,8 +89,98 @@ check(
         Moved 2 plugin(s) (151.6 MB)
         MacPack fresh-install VST3 cleanup: moved 1 plugin(s) (25.0 MB)
         """
-    ) == "VST cleanup: moved 2 plugin(s) (151.6 MB); moved 1 plugin(s) (25.0 MB)",
+    ) == "VST cleanup: moved 2 plugin(s) (151.6 MB); new VST3 twins: moved 1 plugin(s) (25.0 MB)",
     "combines canonical and fresh-install cleanup summaries"
+)
+check(
+    PostInstallHookOutput.failureSummary(
+        displayName: "VST cleanup",
+        output: "MacPack hook stage failed: duplicate cleanup (OSError: boom)\nTraceback…\n",
+        logPath: "/Library/Logs/MacPack/vst-cleanup.log"
+    ) == "VST cleanup warning: duplicate cleanup (OSError: boom) failed (see /Library/Logs/MacPack/vst-cleanup.log)",
+    "names the failed hook stage"
+)
+check(
+    PostInstallHookOutput.failureSummary(
+        displayName: "VST cleanup",
+        output: "Traceback…\n",
+        logPath: "/x.log"
+    ) == "VST cleanup warning: failed (see /x.log)",
+    "falls back to a generic hook failure summary"
+)
+
+// Real install.log excerpt from a Pianoteq plug-in package refused by its
+// preinstall while Ableton Live was running. An earlier script's noise must
+// not be reported as the reason.
+let pianoteqLog = """
+2026-10-28 19:20:39+01 paper package_script_service[51038]: PackageKit: Executing script "preinstall" in /tmp/PKInstallSandbox.E2JDky/Scripts/com.orpheus.pianoteq.vst3.abc
+2026-10-28 19:20:39+01 paper package_script_service[51038]: ./preinstall: xattr: No such file: /Library/Audio/Plug-Ins/VST3/Other.vst3
+2026-10-28 19:20:40+01 paper installd[1094]: PackageKit (package_script_service): Preparing to execute script "./preinstall" in /private/tmp/PKInstallSandbox.E2JDky/Scripts/com.orpheus.pianoteq.au.jZR2qD
+2026-10-28 19:20:40+01 paper package_script_service[51038]: PackageKit: Executing script "preinstall" in /tmp/PKInstallSandbox.E2JDky/Scripts/com.orpheus.pianoteq.au.jZR2qD
+2026-10-28 19:20:41+01 paper package_script_service[51038]: ./preinstall: + set -e
+2026-10-28 19:20:41+01 paper package_script_service[51038]: ./preinstall: Pianoteq installer: Close audio hosts and AU hosting services before installing or restoring.
+2026-10-28 19:20:41+01 paper package_script_service[51038]: Responsibility set back to self.
+2026-10-28 19:20:42+01 paper installd[1094]: PackageKit: Install Failed: Error Domain=PKInstallErrorDomain Code=112 "An error occurred while running scripts from the package “Install Plugins.pkg”." UserInfo={NSFilePath=./preinstall, NSURL=file:///x/Install%20Plugins.pkg#Pianoteq-AU.pkg, PKInstallPackageIdentifier=com.orpheus.pianoteq.au} {
+	    NSFilePath = "./preinstall";
+	}
+2026-10-28 19:20:42+01 paper installer[74909]: Install failed: The Installer encountered an error that caused the installation to fail. Contact the software manufacturer for assistance.
+"""
+let genericInstallerLine = "installer: The install failed. (The Installer encountered an error that caused the installation to fail. Contact the software manufacturer for assistance. An error occurred while running scripts from the package “Install Plugins.pkg”.)"
+check(
+    InstallFailureDiagnosis.scriptFailure(inInstallLog: pianoteqLog)
+        == InstallFailureDiagnosis.ScriptFailure(
+            script: "preinstall",
+            messages: ["Pianoteq installer: Close audio hosts and AU hosting services before installing or restoring."]
+        ),
+    "extracts the failing package script and its own message"
+)
+let pianoteqSummary = InstallFailureDiagnosis.summary(
+    installerSummary: genericInstallerLine,
+    installLog: pianoteqLog
+)
+check(
+    pianoteqSummary
+        == "preinstall script refused: Pianoteq installer: Close audio hosts and AU hosting services before installing or restoring.",
+    "replaces Installer's generic failure with the package's reason"
+)
+check(
+    InstallFailureDiagnosis.isBlockedByRunningSoftware(pianoteqSummary),
+    "recognises a package blocked by running audio hosts"
+)
+check(
+    InstallFailureDiagnosis.summary(
+        installerSummary: "installer: Error -",
+        installLog: "2026-10-28 paper installer[1]: Install failed: something\n"
+    ) == "installer: Error -",
+    "keeps Installer's summary when no package script failed"
+)
+for blocked in [
+    "Please quit Logic Pro before continuing.",
+    "Ableton Live is currently running.",
+    "Close all DAWs first"
+] {
+    check(InstallFailureDiagnosis.isBlockedByRunningSoftware(blocked), "blocked: \(blocked)")
+}
+for unrelated in [
+    "installer: Error -",
+    "There is not enough space on the disk.",
+    "This package is incompatible with this version of macOS."
+] {
+    check(!InstallFailureDiagnosis.isBlockedByRunningSoftware(unrelated), "not blocked: \(unrelated)")
+}
+check(
+    ["Live", "Logic Pro X", "REAPER", "Cubase 13", "Bitwig Studio", "Pro Tools"]
+        .allSatisfy { AudioHostCatalog.isAudioHost(executableName: $0) },
+    "recognises common audio hosts"
+)
+check(
+    !["Lively", "Safari", "Liveness", "AUHostingService"]
+        .contains { AudioHostCatalog.isAudioHost(executableName: $0) },
+    "does not treat unrelated processes as audio hosts"
+)
+check(
+    AudioHostCatalog.isAUHostingService(executableName: "AUHostingServiceXPC_arrow"),
+    "recognises AU hosting services"
 )
 
 let primaryHUDOrigin = HUDScreenPlacement.origin(

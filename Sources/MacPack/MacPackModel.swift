@@ -47,6 +47,8 @@ final class MacPackModel: ObservableObject {
     /// can hand the original file back to Installer.app instead of silently
     /// swallowing the user's install.
     var onStagingHandBack: ((URL) -> Void)?
+    /// Opens a package in Installer.app without MacPack intercepting it.
+    var onManualInstall: ((URL) -> Void)?
 
     private let store = QueueStore()
     private let stagingStore = StagingStore()
@@ -64,6 +66,12 @@ final class MacPackModel: ObservableObject {
     /// Set when the user closes the HUD; automatic queue progress will not
     /// bring it back until the user starts new work (enqueue/retry/approve).
     private var hudDismissed = false
+    private var hostTerminationObserver: NSObjectProtocol?
+    private var blockedRecheck: DispatchWorkItem?
+    /// Jobs already retried once after stopping idle AU hosting services, so a
+    /// package that keeps refusing cannot loop.
+    private var auServiceRetriedJobs = Set<UUID>()
+    private var idleServiceStopAttempts = 0
 
     init() {
         defaults.register(defaults: [
@@ -96,6 +104,7 @@ final class MacPackModel: ObservableObject {
         activeJob
             ?? jobs.first(where: { $0.status == .queued })
             ?? jobs.first(where: { $0.status == .waiting })
+            ?? jobs.last(where: { $0.status == .blocked })
             ?? jobs.last(where: { $0.status == .failed })
             ?? jobs.last(where: { $0.status == .installed })
     }
@@ -120,7 +129,7 @@ final class MacPackModel: ObservableObject {
         }
         let retainedSpoolIDs = Set(
             jobs
-                .filter { $0.status.isPending || $0.status == .failed }
+                .filter { $0.status.keepsStagedCopy }
                 .map(\.id)
         )
         stagingQueue.async { [stagingStore] in
@@ -128,6 +137,10 @@ final class MacPackModel: ObservableObject {
         }
         for job in jobs where job.status == .staging {
             stage(jobID: job.id, sourcePath: job.sourcePath ?? job.path)
+        }
+        watchForHostsQuitting()
+        if jobs.contains(where: { $0.status == .blocked }) {
+            scheduleBlockedRecheck(after: 0)
         }
     }
 
@@ -181,7 +194,8 @@ final class MacPackModel: ObservableObject {
 
     func cancel(_ id: UUID) {
         guard let index = jobs.firstIndex(where: { $0.id == id }),
-              jobs[index].status == .queued || jobs[index].status == .waiting else { return }
+              jobs[index].status == .queued || jobs[index].status == .waiting
+                || jobs[index].status == .blocked else { return }
         let stagedPath = jobs[index].path
         jobs[index].status = .cancelled
         jobs[index].message = "Cancelled"
@@ -196,7 +210,7 @@ final class MacPackModel: ObservableObject {
 
     func retry(_ id: UUID) {
         guard let index = jobs.firstIndex(where: { $0.id == id }),
-              jobs[index].status == .failed else { return }
+              jobs[index].status == .failed || jobs[index].status == .blocked else { return }
         let path = jobs[index].path
         if stagingStore.contains(path), FileManager.default.fileExists(atPath: path) {
             jobs[index].status = .queued
@@ -215,9 +229,41 @@ final class MacPackModel: ObservableObject {
         }
     }
 
+    /// Manual fallback: hands the package to Apple's Installer.app, which shows
+    /// the package's own UI and messages. Prefers the user's original file
+    /// (same Gatekeeper treatment as double-clicking it); falls back to the
+    /// staged copy when the original is gone, e.g. on an ejected disk image.
+    func openInInstaller(_ id: UUID) {
+        guard let index = jobs.firstIndex(where: { $0.id == id }),
+              jobs[index].status == .failed || jobs[index].status == .blocked,
+              let onManualInstall else { return }
+
+        let fileManager = FileManager.default
+        let candidates = [jobs[index].sourcePath, jobs[index].path].compactMap { $0 }
+        guard let path = candidates.first(where: { fileManager.fileExists(atPath: $0) }) else {
+            notice = "\(jobs[index].fileName) is no longer on disk. Open the original package again."
+            return
+        }
+
+        jobs[index].status = .handedOff
+        jobs[index].progress = nil
+        jobs[index].message = "Opened in Installer.app — finish there. MacPack cleanup does not run for manual installs."
+        auServiceRetriedJobs.remove(id)
+        notice = nil
+        persist()
+        settleHUDIfIdle()
+        onManualInstall(URL(fileURLWithPath: path))
+    }
+
     func clearFinished() {
+        // Installer.app may still be reading a handed-off staged copy.
+        let installerRunning = !NSRunningApplication
+            .runningApplications(withBundleIdentifier: "com.apple.installer").isEmpty
         let stagedPaths = jobs
-            .filter { $0.status.isFinished && stagingStore.contains($0.path) }
+            .filter {
+                $0.status.isFinished && stagingStore.contains($0.path)
+                    && !($0.status == .handedOff && installerRunning)
+            }
             .map(\.path)
         jobs.removeAll(where: { $0.status.isFinished })
         persist()
@@ -465,11 +511,17 @@ final class MacPackModel: ObservableObject {
                     try? stagingStore.removeStagedPackage(atPath: stagedPath)
                 }
             }
+        } else if exitCode != Int(EX_UNAVAILABLE),
+                  InstallFailureDiagnosis.isBlockedByRunningSoftware(summary) {
+            handleBlockedFailure(index: index, summary: summary)
         } else {
             jobs[index].status = .failed
             jobs[index].progress = nil
             jobs[index].message = summary
             notice = "\(jobs[index].fileName) failed: \(summary)"
+        }
+        if exitCode == 0 || jobs[index].status == .failed {
+            auServiceRetriedJobs.remove(id)
         }
         persist()
 
@@ -481,6 +533,104 @@ final class MacPackModel: ObservableObject {
 
         startNextIfPossible()
         settleHUDIfIdle()
+    }
+
+    // MARK: Packages blocked by running apps
+
+    /// A package refused to install because something is running. If audio
+    /// hosts are open, wait for them to quit and retry automatically. If only
+    /// an orphaned AU hosting service is left, stop it and retry once now.
+    private func handleBlockedFailure(index: Int, summary: String) {
+        let id = jobs[index].id
+        let snapshot = RunningSoftware.scan()
+        jobs[index].progress = nil
+
+        if !snapshot.audioHosts.isEmpty {
+            let names = Self.list(snapshot.hostNames)
+            jobs[index].status = .blocked
+            jobs[index].message = "Quit \(names) — MacPack installs it automatically after."
+                + Self.blockedReasonMarker + summary
+            notice = "\(jobs[index].fileName) is waiting for you to quit \(names). It installs automatically once they close."
+            return
+        }
+
+        if !snapshot.auHostingServices.isEmpty, !auServiceRetriedJobs.contains(id),
+           RunningSoftware.terminateIdleAUHostingServices(in: snapshot) > 0 {
+            auServiceRetriedJobs.insert(id)
+            jobs[index].status = .blocked
+            jobs[index].message = "Stopped an idle AU hosting service — retrying…"
+            scheduleBlockedRecheck(after: 2)
+            return
+        }
+
+        jobs[index].status = .failed
+        jobs[index].message = summary
+        notice = "\(jobs[index].fileName) failed: \(summary)"
+    }
+
+    private func watchForHostsQuitting() {
+        guard hostTerminationObserver == nil else { return }
+        hostTerminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, jobs.contains(where: { $0.status == .blocked }) else { return }
+            // AU hosting services wind down shortly after their host.
+            scheduleBlockedRecheck(after: 3)
+        }
+    }
+
+    private func scheduleBlockedRecheck(after delay: TimeInterval) {
+        blockedRecheck?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.recheckBlockedJobs()
+        }
+        blockedRecheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func recheckBlockedJobs() {
+        guard jobs.contains(where: { $0.status == .blocked }) else { return }
+        let snapshot = RunningSoftware.scan()
+        guard snapshot.audioHosts.isEmpty else {
+            let names = Self.list(snapshot.hostNames)
+            for index in jobs.indices where jobs[index].status == .blocked {
+                // Keep the package's own reason; only the app list changes.
+                let reason = jobs[index].message
+                    .components(separatedBy: Self.blockedReasonMarker).dropFirst().first
+                jobs[index].message = "Quit \(names) — MacPack installs it automatically after."
+                    + (reason.map { Self.blockedReasonMarker + $0 } ?? "")
+            }
+            persist()
+            return
+        }
+
+        if idleServiceStopAttempts < 3,
+           RunningSoftware.terminateIdleAUHostingServices(in: snapshot) > 0 {
+            idleServiceStopAttempts += 1
+            scheduleBlockedRecheck(after: 2)
+            return
+        }
+        idleServiceStopAttempts = 0
+
+        for index in jobs.indices where jobs[index].status == .blocked {
+            jobs[index].status = .queued
+            jobs[index].message = "Apps closed — installing"
+        }
+        persist()
+        showHUDNow(userInitiated: true)
+        startNextIfPossible()
+    }
+
+    private static let blockedReasonMarker = " Package said: "
+
+    private static func list(_ names: [String]) -> String {
+        switch names.count {
+        case 0: return "the open audio apps"
+        case 1: return names[0]
+        default: return names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+        }
     }
 
     private func persist() {
@@ -511,7 +661,8 @@ final class MacPackModel: ObservableObject {
 
         // Failures linger a little longer so they can be read, but never pin
         // the HUD on screen; the queue window keeps the full error.
-        let delay: TimeInterval = jobs.last?.status == .failed ? 6 : 2.5
+        let lastStatus = jobs.last?.status
+        let delay: TimeInterval = lastStatus == .failed || lastStatus == .blocked ? 6 : 2.5
         hideHUDGeneration += 1
         let generation = hideHUDGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in

@@ -162,7 +162,7 @@ enum PostInstallHookRunner {
             outputPipe.fileHandleForWriting.closeFile()
             _ = readerFinished.wait(timeout: .now() + 2)
             let message = "Could not start hook: \(error.localizedDescription)"
-            writeLog(hook: hook, output: message)
+            writeLog(hook: hook, packagePath: packagePath, output: message)
             return HookOutcome(summary: "\(hook.displayName) warning: could not start")
         }
 
@@ -184,14 +184,25 @@ enum PostInstallHookRunner {
         if collector.wasTruncated {
             output += "\n[MacPack truncated hook output after \(maximumOutputBytes) bytes.]\n"
         }
-        writeLog(hook: hook, output: output)
+        let exitDescription = process.terminationReason == .exit
+            ? "exit status \(process.terminationStatus)"
+            : "terminated by signal \(process.terminationStatus)"
+        writeLog(
+            hook: hook,
+            packagePath: packagePath,
+            output: output + "\n[MacPack: hook finished with \(exitDescription)\(timedOut ? " after timing out" : "").]\n"
+        )
 
         if timedOut {
             return HookOutcome(summary: "\(hook.displayName) warning: timed out")
         }
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {
             return HookOutcome(
-                summary: "\(hook.displayName) warning: failed (see /Library/Logs/MacPack)"
+                summary: PostInstallHookOutput.failureSummary(
+                    displayName: hook.displayName,
+                    output: output,
+                    logPath: logRoot.appendingPathComponent("\(hook.id).log").path
+                )
             )
         }
 
@@ -311,21 +322,57 @@ enum PostInstallHookRunner {
         }
     }
 
-    private static func writeLog(hook: PostInstallHookDescriptor, output: String) {
+    /// Writes `<id>.log` (latest run) plus a timestamped copy under
+    /// `history/`, so an earlier failure is not overwritten by later installs.
+    private static func writeLog(
+        hook: PostInstallHookDescriptor,
+        packagePath: String,
+        output: String
+    ) {
         do {
+            let historyRoot = logRoot.appendingPathComponent("history", isDirectory: true)
             try FileManager.default.createDirectory(
-                at: logRoot,
+                at: historyRoot,
                 withIntermediateDirectories: true
             )
             _ = chmod(logRoot.path, 0o755)
+            _ = chmod(historyRoot.path, 0o755)
 
             let timestamp = ISO8601DateFormatter().string(from: Date())
-            let contents = "MacPack post-install hook: \(hook.id)\nStarted: \(timestamp)\n\n\(output)"
+            let packageName = URL(fileURLWithPath: packagePath).lastPathComponent
+            let contents = """
+            MacPack post-install hook: \(hook.id)
+            Package: \(packageName)
+            Finished: \(timestamp)
+
+            \(output)
+            """
+            let data = Data(contents.utf8)
+
             let logURL = logRoot.appendingPathComponent("\(hook.id).log")
-            try Data(contents.utf8).write(to: logURL, options: .atomic)
+            try data.write(to: logURL, options: .atomic)
             _ = chmod(logURL.path, 0o644)
+
+            let stamp = timestamp.replacingOccurrences(of: ":", with: "")
+            let historyURL = historyRoot.appendingPathComponent("\(hook.id)-\(stamp).log")
+            try data.write(to: historyURL, options: .atomic)
+            _ = chmod(historyURL.path, 0o644)
+            pruneHistory(at: historyRoot, hookID: hook.id, keeping: 40)
         } catch {
             // Hook execution must not turn a successful package install into a failure.
+        }
+    }
+
+    private static func pruneHistory(at root: URL, hookID: String, keeping limit: Int) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
+            return
+        }
+        // ISO-8601 stamps sort chronologically by name.
+        let runs = names
+            .filter { $0.hasPrefix("\(hookID)-") && $0.hasSuffix(".log") }
+            .sorted()
+        for name in runs.dropLast(limit) {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(name))
         }
     }
 }

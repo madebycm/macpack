@@ -64,11 +64,13 @@ public enum PostInstallHookOutput {
             $0.hasPrefix("MacPack fresh-install VST3 cleanup: moved ")
         })
 
+        // The fresh-install pass is a separate move (VST3 twins of AUs this
+        // package just installed); label it so it never reads as a repeat.
         if let moved, let freshInstall {
-            return "\(displayName): \(moved.lowercasedFirst); \(freshInstall.afterColon)"
+            return "\(displayName): \(moved.lowercasedFirst); new VST3 twins: \(freshInstall.afterColon)"
         }
         if let freshInstall {
-            return "\(displayName): \(freshInstall.afterColon)"
+            return "\(displayName): new VST3 twins: \(freshInstall.afterColon)"
         }
         if let moved {
             return "\(displayName): \(moved.lowercasedFirst)"
@@ -83,6 +85,21 @@ public enum PostInstallHookOutput {
             return "\(displayName): \(warning.lowercasedFirst)"
         }
         return "\(displayName) complete"
+    }
+
+    /// Summary for a hook that exited non-zero: names the failed stage when
+    /// the hook reported one, so the queue says more than "failed".
+    public static func failureSummary(displayName: String, output: String, logPath: String) -> String {
+        let marker = "MacPack hook stage failed: "
+        let stages = output
+            .split(whereSeparator: { $0.isNewline })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.hasPrefix(marker) }
+            .map { String($0.dropFirst(marker.count)) }
+        guard !stages.isEmpty else {
+            return "\(displayName) warning: failed (see \(logPath))"
+        }
+        return "\(displayName) warning: \(stages.joined(separator: "; ")) failed (see \(logPath))"
     }
 }
 

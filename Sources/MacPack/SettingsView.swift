@@ -332,7 +332,7 @@ private struct JobRow: View {
 
                 Text(job.message)
                     .font(.system(size: 10))
-                    .foregroundStyle(job.status == .failed ? .red : .secondary)
+                    .foregroundStyle(messageColor)
                     .lineLimit(2)
             }
 
@@ -347,9 +347,25 @@ private struct JobRow: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Remove from queue")
-            } else if job.status == .failed {
-                Button("Retry") { model.retry(job.id) }
+            } else if job.status == .failed || job.status == .blocked {
+                VStack(alignment: .trailing, spacing: 4) {
+                    Button(job.status == .blocked ? "Retry Now" : "Retry") {
+                        model.retry(job.id)
+                    }
                     .controlSize(.small)
+                    Button("Use Installer") { model.openInInstaller(job.id) }
+                        .controlSize(.small)
+                        .help("Open this package in Apple's Installer instead")
+                }
+                if job.status == .blocked {
+                    Button {
+                        model.cancel(job.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Stop waiting and remove from queue")
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -380,6 +396,14 @@ private struct JobRow: View {
         return job.status.label
     }
 
+    private var messageColor: Color {
+        switch job.status {
+        case .failed: return .red
+        case .blocked: return .orange
+        default: return .secondary
+        }
+    }
+
     private var iconName: String {
         switch job.status {
         case .staging: return "arrow.triangle.2.circlepath.circle.fill"
@@ -389,6 +413,8 @@ private struct JobRow: View {
         case .postProcessing: return "sparkles"
         case .installed: return "checkmark.circle.fill"
         case .failed: return "exclamationmark.circle.fill"
+        case .blocked: return "hourglass.circle.fill"
+        case .handedOff: return "arrow.up.forward.app.fill"
         case .cancelled: return "xmark.circle.fill"
         }
     }
@@ -397,6 +423,7 @@ private struct JobRow: View {
         switch job.status {
         case .installed: return .green
         case .failed: return .red
+        case .blocked: return .orange
         case .staging, .installing, .postProcessing: return .accentColor
         default: return .secondary
         }

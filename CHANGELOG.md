@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Failed installs show the package's own reason (its pre/postinstall script output from `install.log`) instead of Installer's generic "Contact the software manufacturer".
+- Packages that refuse to install while audio hosts run (e.g. Pianoteq with Ableton Live open) wait as "Waiting for apps", name the blocking apps, and install automatically once they quit; idle AU hosting services left behind by a closed DAW are stopped and the install retried once.
+- "Use Installer" manual fallback on failed or waiting rows opens the package in Apple's Installer without MacPack re-intercepting it.
+- Post-install cleanup runs each stage independently, names the failed stage with a traceback, and keeps a 40-run log history under `/Library/Logs/MacPack/history`; the fresh-install VST3 pass is labelled so it no longer reads as a duplicate.
 - Melodyne is protected from duplicate-format and optional broken-signature cleanup, including fresh-install VST3 cleanup.
 - Installer-service setup now registers missing embedded services, reports failed connections accurately, and reconnects waiting packages after setup, activation, or retry.
 - Package reinstalls reload the on-demand helper so updates and repairs take effect immediately.

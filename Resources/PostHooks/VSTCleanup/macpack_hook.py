@@ -11,6 +11,7 @@ import subprocess
 import sqlite3
 import sys
 import tempfile
+import traceback
 
 _ORIGINAL_SUBPROCESS_RUN = subprocess.run
 _ROOT_COMMANDS = {
@@ -247,6 +248,30 @@ def _ableton_matches_or_skip(find_matches):
         return None, []
 
 
+def _m4l_matches_or_skip(find_matches):
+    # sqlite3 opens lazily, so a locked/unreadable Live index raises on the
+    # first query, outside the canonical connect() guard.
+    try:
+        return find_matches()
+    except sqlite3.Error as exc:
+        print(f"MacPack skipped Max for Live preset cleanup: {exc}")
+        return None, []
+
+
+def _run_stage(name: str, action, failures: list[str]) -> None:
+    """Run one cleanup stage; a crash in one must not skip the others."""
+    try:
+        action()
+    except BaseException as exc:  # SystemExit/KeyboardInterrupt from canonical code too
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        detail = f"{type(exc).__name__}: {exc}".strip().rstrip(":")
+        print(f"MacPack hook stage failed: {name} ({detail})")
+        traceback.print_exc(file=sys.stdout)
+        print()
+        failures.append(name)
+
+
 def main() -> int:
     if os.geteuid() != 0:
         print("MacPack VST cleanup must run inside the root installer helper.", file=sys.stderr)
@@ -259,8 +284,21 @@ def main() -> int:
         print("MacPack did not provide the hook user context.", file=sys.stderr)
         return 78
 
-    vst_cleaner, compatibility_tree = _load_canonical_cleaner()
-    packaged_pairs = _package_plugin_pair_stems(package_path) if package_path else set()
+    try:
+        vst_cleaner, compatibility_tree = _load_canonical_cleaner()
+    except Exception as exc:
+        print(f"MacPack hook stage failed: load cleaner ({type(exc).__name__}: {exc})")
+        traceback.print_exc(file=sys.stdout)
+        return 1
+
+    packaged_pairs: set[str] = set()
+    failures: list[str] = []
+
+    def inspect_package() -> None:
+        packaged_pairs.update(_package_plugin_pair_stems(package_path))
+
+    if package_path:
+        _run_stage("package inspection", inspect_package, failures)
 
     # Keep the canonical cleaner byte-for-byte. These are the only integration
     # overrides: recoverable storage, no password cache, no nested sudo,
@@ -271,25 +309,40 @@ def main() -> int:
     vst_cleaner.subprocess.run = _run_user_defaults
     original_diagnostics = vst_cleaner.ableton_diagnostics
     original_matches = vst_cleaner.find_vst3_shadowed_by_au
+    original_m4l_matches = getattr(vst_cleaner, "find_redundant_m4l_adv", None)
     vst_cleaner.ableton_diagnostics = lambda: _ableton_diagnostics_or_skip(
         original_diagnostics
     )
     vst_cleaner.find_vst3_shadowed_by_au = lambda: _ableton_matches_or_skip(
         original_matches
     )
+    if original_m4l_matches is not None:
+        vst_cleaner.find_redundant_m4l_adv = lambda: _m4l_matches_or_skip(
+            original_m4l_matches
+        )
 
     try:
-        vst_cleaner.main()
-        _move_fresh_vst3_pairs(vst_cleaner, packaged_pairs)
-        vst_cleaner.list_recent_plugins()
-        vst_cleaner.configure_crash_reporter(enable=False)
+        _run_stage("duplicate cleanup", vst_cleaner.main, failures)
+        _run_stage(
+            "fresh-install VST3 cleanup",
+            lambda: _move_fresh_vst3_pairs(vst_cleaner, packaged_pairs),
+            failures,
+        )
+        _run_stage("recent plug-in list", vst_cleaner.list_recent_plugins, failures)
+        _run_stage(
+            "crash reporter setting",
+            lambda: vst_cleaner.configure_crash_reporter(enable=False),
+            failures,
+        )
     finally:
         vst_cleaner.subprocess.run = _ORIGINAL_SUBPROCESS_RUN
         vst_cleaner.ableton_diagnostics = original_diagnostics
         vst_cleaner.find_vst3_shadowed_by_au = original_matches
+        if original_m4l_matches is not None:
+            vst_cleaner.find_redundant_m4l_adv = original_m4l_matches
         compatibility_tree.cleanup()
 
-    return 0
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
