@@ -39,6 +39,18 @@ payload="$stage_root/payload"
     "$payload/Library/LaunchDaemons/com.macpack.installer.plist"
 /bin/cp -X "$app/Contents/Resources/ClientRequirement.txt" \
     "$payload/Library/Application Support/MacPack/client.requirement"
+# An ad-hoc signature has no certificate, and anyone can claim the identifier. Pin the
+# root helper to this exact build instead. (The copy inside the app cannot hold its own hash.)
+signature_info=$(/usr/bin/codesign -dv "$app" 2>&1)
+if [[ "$signature_info" == *"Signature=adhoc"* ]]; then
+    raw_requirement=$(/usr/bin/codesign -d -r- "$app" 2>&1)
+    pinned=${raw_requirement##*designated => }
+    if [[ "$pinned" != 'cdhash H"'* ]]; then
+        print -u2 "could not pin the ad-hoc build: $pinned"
+        exit 70
+    fi
+    print -r -- "$pinned" > "$payload/Library/Application Support/MacPack/client.requirement"
+fi
 /bin/chmod 0755 "$payload/Library/PrivilegedHelperTools/com.macpack.installer"
 /bin/chmod 0644 \
     "$payload/Library/LaunchDaemons/com.macpack.installer.plist" \
